@@ -1,0 +1,7 @@
+## Interface: 16001
+## Title: Debuff Anchor
+## Notes: Keeps the Debuff Frame against your shown buffs as buff rows grow, with an Edit Mode option for the side.
+## Version: @project-version@
+## SavedVariables: DebuffAnchorDB
+
+DebuffAnchor.lua
