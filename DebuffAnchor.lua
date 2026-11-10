@@ -10,7 +10,9 @@ local warnedLoop
 local events = CreateFrame("Frame")
 
 -- Blizzard sizes the Buff Frame for its icon limit, so its edges never move as buffs come and go.
--- This returns the part its shown buffs fill, in Buff Frame units from its bottom left.
+-- This returns the part its shown buffs fill, in Buff Frame units from its bottom left. The frame
+-- also holds the collapse button on the side the icons start from, which is left out the way
+-- AuraFrameMixin:UpdateSize adds it in.
 local function BuffBlock()
     local container = BuffFrame.AuraContainer
     local stride = container.iconStride or 1
@@ -24,12 +26,17 @@ local function BuffBlock()
     local lines = math.min(math.ceil(shown / stride), maxLines)
     local width, height = BuffFrame:GetSize()
     local left, bottom, right, top = 0, 0, width, height
+    local button = BuffFrame.CollapseAndExpandButton
     if container.isHorizontal then
         local used = height * lines / maxLines
         if container.addIconsToTop then top = used else bottom = height - used end
+        local inset = button:GetWidth() * button:GetScale()
+        if container.addIconsToRight then left = inset else right = width - inset end
     else
         local used = width * lines / maxLines
         if container.addIconsToRight then right = used else left = width - used end
+        local inset = button:GetHeight() * button:GetScale()
+        if container.addIconsToTop then bottom = inset else top = height - inset end
     end
     return left, bottom, right, top, lines, maxLines
 end
