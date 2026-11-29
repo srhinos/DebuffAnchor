@@ -1,12 +1,12 @@
 local addonName = ...
 
--- Nothing here hooks Blizzard code: a hook runs inside Blizzard's call and taints whatever Blizzard
--- runs after it, which breaks secret aura values and buff cancelling in combat. All work happens
--- in this add-on's own events, timers and Edit Mode callbacks instead.
+-- Nothing here hooks Blizzard code: a hook runs inside Blizzard's call and taints whatever Blizzard runs after it, which breaks secret aura values and buff cancelling in combat.
+-- Moves use the frame's own SetPointBase and ClearAllPointsBase: Edit Mode's SetPoint overrides record a snap and mark its anchors dirty, which would taint Edit Mode and overwrite the user's saved position.
 
+local PREFIX = "|cff33ff99" .. C_AddOns.GetAddOnMetadata(addonName, "Title") .. ":|r "
 local SIDES = { "OFF", "ABOVE", "BELOW", "LEFT", "RIGHT" }
-local SIDE_LABELS = { OFF = "Off", ABOVE = "Above", BELOW = "Below", LEFT = "Left", RIGHT = "Right" }
 local DEFAULTS = { side = "ABOVE", spacing = 0 }
+local BUFF_CVARS = { consolidatebuffs = true, collapseexpandbuffs = true }
 
 local db
 local scheduled
@@ -14,10 +14,17 @@ local warnedLoop
 local driver = CreateFrame("Frame")
 local panel, sideButtons
 
+local IS_SIDE = {}
+for _, side in ipairs(SIDES) do
+    IS_SIDE[side] = true
+end
+
+local function SideLabel(side)
+    return side:sub(1, 1) .. side:sub(2):lower()
+end
+
 -- Blizzard sizes the Buff Frame for its icon limit, so its edges never move as buffs come and go.
--- This returns the part its shown buffs fill, in Buff Frame units from its bottom left. The frame
--- also holds the collapse button on the side the icons start from, which is left out the way
--- AuraFrameMixin:UpdateSize adds it in.
+-- This returns the part its shown buffs fill, in Buff Frame units from its bottom left. The frame also holds the collapse button on the side the icons start from, which is left out the way AuraFrameMixin:UpdateSize adds it in.
 local function BuffBlock()
     local container = BuffFrame.AuraContainer
     local stride = container.iconStride or 1
@@ -53,8 +60,8 @@ local function Target()
     local debuffs = DebuffFrame.AuraContainer
     local h = debuffs.addIconsToRight and "LEFT" or "RIGHT"
     local v = debuffs.addIconsToTop and "BOTTOM" or "TOP"
-    local alignX = h == "LEFT" and left or right
-    local alignY = v == "BOTTOM" and bottom or top
+    local alignX = debuffs.addIconsToRight and left or right
+    local alignY = debuffs.addIconsToTop and bottom or top
     local point, x, y, dx, dy
     if db.side == "ABOVE" then
         point, x, y, dx, dy = "BOTTOM" .. h, alignX, top, 0, 1
@@ -76,35 +83,35 @@ local function Restore()
         return
     end
     local scale = DebuffFrame:GetScale()
-    DebuffFrame:ClearAllPoints()
-    DebuffFrame:SetPoint(anchor.point, anchor.relativeTo, anchor.relativePoint, anchor.offsetX / scale, anchor.offsetY / scale)
+    DebuffFrame:ClearAllPointsBase()
+    DebuffFrame:SetPointBase(anchor.point, anchor.relativeTo, anchor.relativePoint, anchor.offsetX / scale, anchor.offsetY / scale)
 end
 
 local function Apply()
     scheduled = false
-    if not db or db.side == "OFF" or DebuffFrame.isDragging then
+    if db.side == "OFF" or DebuffFrame.isDragging then
         return
     end
     if InCombatLockdown() and DebuffFrame:IsProtected() then
         driver:RegisterEvent("PLAYER_REGEN_ENABLED")
         return
     end
+    if DebuffFrame:IsFrameAnchoredToMe(BuffFrame) then
+        if not warnedLoop then
+            warnedLoop = true
+            print(PREFIX .. "Buff Frame is anchored to the Debuff Frame; move it in Edit Mode.")
+        end
+        return
+    end
 
     local point, x, y = Target()
     local current, relativeTo, relativePoint, currentX, currentY = DebuffFrame:GetPoint(1)
     if DebuffFrame:GetNumPoints() == 1 and current == point and relativeTo == BuffFrame and relativePoint == "BOTTOMLEFT"
-        and math.abs(currentX - x) < 0.01 and math.abs(currentY - y) < 0.01 then
+        and ApproximatelyEqual(currentX, x, 0.01) and ApproximatelyEqual(currentY, y, 0.01) then
         return
     end
-
-    DebuffFrame:ClearAllPoints()
-    if not pcall(DebuffFrame.SetPoint, DebuffFrame, point, BuffFrame, "BOTTOMLEFT", x, y) then
-        Restore()
-        if not warnedLoop then
-            warnedLoop = true
-            print("|cff33ff99Debuff Anchor:|r the Buff Frame is anchored to the Debuff Frame. Move the Buff Frame in Edit Mode so it stands on its own.")
-        end
-    end
+    DebuffFrame:ClearAllPointsBase()
+    DebuffFrame:SetPointBase(point, BuffFrame, "BOTTOMLEFT", x, y)
 end
 
 -- Runs after Blizzard has finished updating its frames this frame.
@@ -116,6 +123,9 @@ local function Schedule()
 end
 
 local function HighlightSide()
+    if not sideButtons then
+        return
+    end
     for key, button in pairs(sideButtons) do
         if key == db.side then button:LockHighlight() else button:UnlockHighlight() end
     end
@@ -154,10 +164,11 @@ local function CreatePanel()
         local button = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
         button:SetSize(58, 22)
         button:SetPoint("TOP", title, "BOTTOM", (index - 3) * 60, -8)
-        button:SetText(SIDE_LABELS[key])
+        button:SetText(SideLabel(key))
         button:SetScript("OnClick", function() SetSide(key) end)
         sideButtons[key] = button
     end
+    HighlightSide()
 
     local spacing = CreateFrame("Frame", nil, panel, "MinimalSliderWithSteppersTemplate")
     spacing:SetPoint("TOP", title, "BOTTOM", 0, -40)
@@ -179,31 +190,44 @@ local function EditModeTick()
     Apply()
 end
 
+-- Refreshes and stack changes can't change how many buffs show. The payload may be secret in combat, so an unreadable one counts.
+local function ShownBuffsMayChange(info)
+    if type(info) ~= "table" then
+        return true
+    end
+    local ok, readable = pcall(canaccesstable, info)
+    if not (ok and readable) then
+        return true
+    end
+    return info.isFullUpdate or info.addedAuras ~= nil or info.removedAuraInstanceIDs ~= nil
+end
+
 local function Diag()
     local _, _, _, _, lines, maxLines = BuffBlock()
     local buffs, debuffs = BuffFrame.AuraContainer, DebuffFrame.AuraContainer
     local point, relativeTo, relativePoint, x, y = DebuffFrame:GetPoint(1)
-    print(("|cff33ff99Debuff Anchor:|r side=%s spacing=%s protected=%s combat=%s"):format(db.side, db.spacing, tostring(DebuffFrame:IsProtected()), tostring(InCombatLockdown())))
+    print(PREFIX .. ("side=%s spacing=%s protected=%s combat=%s"):format(db.side, db.spacing, tostring(DebuffFrame:IsProtected()), tostring(InCombatLockdown())))
     print(("  buffs: %d/%d lines, %d per line, horizontal=%s up=%s right=%s"):format(lines, maxLines, buffs.iconStride or 0, tostring(buffs.isHorizontal), tostring(buffs.addIconsToTop), tostring(buffs.addIconsToRight)))
     print(("  debuffs: horizontal=%s up=%s right=%s, %s to %s %s %.1f %.1f"):format(tostring(debuffs.isHorizontal), tostring(debuffs.addIconsToTop), tostring(debuffs.addIconsToRight),
         tostring(point), relativeTo and (relativeTo:GetName() or "?") or "nil", tostring(relativePoint), x or 0, y or 0))
 end
 
-driver:SetScript("OnEvent", function(self, event, name)
+driver:SetScript("OnEvent", function(self, event, arg1, arg2)
     if event == "ADDON_LOADED" then
-        if name ~= addonName then
+        if arg1 ~= addonName then
             return
         end
         self:UnregisterEvent(event)
         DebuffAnchorDB = DebuffAnchorDB or {}
         db = setmetatable(DebuffAnchorDB, { __index = DEFAULTS })
-        CreatePanel()
-        HighlightSide()
         self:RegisterEvent("PLAYER_ENTERING_WORLD")
         self:RegisterEvent("EDIT_MODE_LAYOUTS_UPDATED")
         self:RegisterEvent("WEAPON_ENCHANT_CHANGED")
-        self:RegisterUnitEvent("UNIT_AURA", "player")
+        self:RegisterEvent("WEAPON_SLOT_CHANGED")
+        self:RegisterEvent("CVAR_UPDATE")
+        self:RegisterUnitEvent("UNIT_AURA", "player", "vehicle")
         EventRegistry:RegisterCallback("EditMode.Enter", function()
+            if not panel then CreatePanel() end
             self:SetScript("OnUpdate", EditModeTick)
         end, self)
         EventRegistry:RegisterCallback("EditMode.Exit", function()
@@ -211,20 +235,28 @@ driver:SetScript("OnEvent", function(self, event, name)
             panel:Hide()
             Schedule()
         end, self)
-    elseif event == "PLAYER_REGEN_ENABLED" then
-        self:UnregisterEvent(event)
-        Schedule()
-    else
-        Schedule()
+        return
     end
+    if event == "PLAYER_REGEN_ENABLED" then
+        self:UnregisterEvent(event)
+    elseif event == "UNIT_AURA" and not ShownBuffsMayChange(arg2) then
+        return
+    elseif event == "CVAR_UPDATE" and not BUFF_CVARS[tostring(arg1):lower()] then
+        return
+    end
+    Schedule()
 end)
 driver:RegisterEvent("ADDON_LOADED")
 
 SLASH_DEBUFFANCHOR1 = "/dba"
 SlashCmdList.DEBUFFANCHOR = function(message)
-    local side = message:upper():match("^%s*(%a+)")
-    if SIDE_LABELS[side] then
-        SetSide(side)
+    local word = message:upper():match("^%s*(%a+)")
+    if word == "DIAG" then
+        Diag()
+    elseif IS_SIDE[word] then
+        SetSide(word)
+        print(PREFIX .. SideLabel(word))
+    else
+        print(PREFIX .. "/dba off | above | below | left | right | diag")
     end
-    Diag()
 end
